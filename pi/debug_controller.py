@@ -106,7 +106,8 @@ def _tap_id_in(output: str) -> str | None:
 
 
 def detect_chip(probe: dict | None = None,
-                usb_prefix: str | None = None) -> str | None:
+                usb_prefix: str | None = None,
+                usb_location: str | None = None) -> str | None:
     """Auto-detect chip type by trying OpenOCD configs until one succeeds.
 
     Tries each config in sequence. OpenOCD fails fast (~1-2s) on TAP
@@ -125,7 +126,7 @@ def detect_chip(probe: dict | None = None,
     else:
         configs = BUILTIN_DETECT_ORDER
 
-    location = _usb_location(usb_prefix)
+    location = usb_location or _usb_location(usb_prefix)
     gdb_p, telnet_p, tcl_p = _DETECT_PORTS
 
     for chip in configs:
@@ -210,6 +211,7 @@ def detect_slot_jtag(
     usb_devices: list[dict],
     probe_slot_map: dict[str, str] | None = None,
     usb_prefix: str | None = None,
+    usb_location: str | None = None,
 ) -> dict:
     """Detect chip type and JTAG source for a specific slot.
 
@@ -239,7 +241,7 @@ def detect_slot_jtag(
 
     # 1. Built-in USB JTAG on this slot?
     if _slot_has_builtin_jtag(usb_devices):
-        chip = detect_chip(probe=None, usb_prefix=usb_prefix)
+        chip = detect_chip(probe=None, usb_prefix=usb_prefix, usb_location=usb_location)
         if chip:
             print(f"[debug] {slot_label}: built-in JTAG → {chip}",
                   flush=True)
@@ -411,7 +413,7 @@ def start(slot_label: str, slot: dict, gdb_port: int, telnet_port: int,
                 return {"ok": False,
                         "error": f"chip '{chip}' has no USB JTAG — "
                                  f"supported: {supported}"}
-            location = _usb_location(slot.get("_usb_prefix"))
+            location = slot.get("_usb_location") or _usb_location(slot.get("_usb_prefix"))
             if location:
                 cmd += ["-c", f"adapter usb location {location}"]
             cmd += ["-f", BUILTIN_CONFIGS[chip]]

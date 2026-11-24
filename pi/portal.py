@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 import debug_controller
+import usb_topology
 import gpiod
 import mqtt_controller
 import netscan_controller
@@ -287,10 +288,11 @@ def _usb_device_for_slot(slot: dict) -> str | None:
 
     The devnode knows the answer, so ask it when the key cannot say.
     """
-    usb_device = _slot_key_to_usb_device(slot.get("slot_key") or "")
+    # The active tty path is authoritative; ID_PATH bus numbers are not.
+    usb_device = _usb_device_from_devnode(slot.get("devnode") or "")
     if usb_device:
         return usb_device
-    return _usb_device_from_devnode(slot.get("devnode") or "")
+    return _slot_key_to_usb_device(slot.get("slot_key") or "")
 
 
 def _usb_unbind(usb_device: str) -> bool:
@@ -1072,7 +1074,8 @@ def scan_existing_devices():
                         psm = _build_probe_slot_map()
                         info = debug_controller.detect_slot_jtag(
                             s["label"], usb_devs, psm,
-                            usb_prefix=s.get("_usb_prefix"))
+                            usb_prefix=s.get("_usb_prefix"),
+                            usb_location=s.get("_usb_location"))
                         chip = info["chip"]
                         jtag_slot = info["jtag_slot"]
                         if chip and jtag_slot:
@@ -1185,44 +1188,13 @@ def _is_probe_slot(slot: dict) -> bool:
 
 
 def _scan_usb_devices(slot: dict) -> list[dict]:
-    """Scan sysfs for USB devices matching this slot's USB prefix.
+    """Enumerate USB devices in this slot using kernel USB location."""
+    location = usb_topology.location_for_slot(
+        slot.get("devnode"), slot.get("_usb_prefix"),
+        devnode_lookup=_usb_device_from_devnode)
+    slot["_usb_location"] = location
+    return usb_topology.scan_devices(location)
 
-    Returns list of {product, vid_pid} for non-serial USB devices (e.g. HID).
-    Slot prefix "0:1.1" maps to sysfs path "1-1.1*".
-    """
-    prefix = slot.get("_usb_prefix")
-    if not prefix:
-        return []
-    # Convert slot prefix "0:1.1" → sysfs glob "1-1.1*"
-    # prefix format: "0:1.X" or "0:1.X.Y"
-    parts = prefix.split(":")  # ["0", "1.1"]
-    if len(parts) != 2:
-        return []
-    sysfs_pattern = f"1-{parts[1]}"
-    sysfs_base = "/sys/bus/usb/devices"
-    devices = []
-    import glob as _glob
-    for path in sorted(_glob.glob(f"{sysfs_base}/{sysfs_pattern}*")):
-        name = os.path.basename(path)
-        # Skip interface entries (contain ':')
-        if ":" in name:
-            continue
-        prod_file = os.path.join(path, "product")
-        vid_file = os.path.join(path, "idVendor")
-        pid_file = os.path.join(path, "idProduct")
-        if not os.path.isfile(prod_file):
-            continue
-        try:
-            product = open(prod_file).read().strip()
-            vid = open(vid_file).read().strip() if os.path.isfile(vid_file) else "?"
-            pid = open(pid_file).read().strip() if os.path.isfile(pid_file) else "?"
-            # Skip hubs
-            if "hub" in product.lower():
-                continue
-            devices.append({"product": product, "vid_pid": f"{vid}:{pid}"})
-        except OSError:
-            continue
-    return devices
 
 
 def _refresh_all_usb_devices():
@@ -3148,7 +3120,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             psm = _build_probe_slot_map()
                             info = debug_controller.detect_slot_jtag(
                                 _lbl, _usb, psm,
-                                usb_prefix=s.get("_usb_prefix"))
+                                usb_prefix=s.get("_usb_prefix"),
+                            usb_location=s.get("_usb_location"))
                             chip = info["chip"]
                             jtag_slot = info["jtag_slot"]
                             if chip and jtag_slot:
