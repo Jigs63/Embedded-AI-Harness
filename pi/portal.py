@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 import debug_controller
 import usb_topology
-import gpiod
+from gpio_controller import GPIOController
 import mqtt_controller
 import netscan_controller
 import tls_mirror_controller
@@ -112,12 +112,11 @@ _human_lock = threading.Lock()
 _test_lock = threading.Lock()
 _test_session = None  # dict or None; see _handle_test_update for schema
 
-# GPIO control — drive Pi GPIO pins from test scripts (e.g. hold DUT GPIO low)
+# GPIO control — default settings preserve existing Raspberry Pi behavior.
 _gpio_lock = threading.Lock()
-_gpio_chip = None       # gpiod.Chip, opened lazily
-_gpio_requests = {}     # pin -> gpiod.LineRequest
-_gpio_directions = {}   # pin -> "output" | "input"
-GPIO_ALLOWED = {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}  # BCM GPIOs safe for DUT control
+_gpio_controller = None
+_gpio_settings = {"chip": "/dev/gpiochip0", "drive": "push_pull"}
+GPIO_ALLOWED = {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}
 # Reserved: GPIO 2/3 = I2C (Si5351), GPIO 5/6 = GPCLK, GPIO 6/12/13 = PE4302 LE/CLK/DATA
 
 # Unified signal generator (Si5351 / PE4302 with GPCLK fallback)
@@ -160,45 +159,21 @@ SERIAL_BUF_MAXLEN = 1000
 
 
 
+def _gpio_get_controller():
+    global _gpio_controller
+    if _gpio_controller is None:
+        _gpio_controller = GPIOController(**_gpio_settings)
+    return _gpio_controller
+
+
 def _gpio_set(pin, value):
-    """Set a GPIO pin: value=0 (low), 1 (high), or "z" (input with pull-up)."""
-    global _gpio_chip
+    """Set a permitted GPIO line to 0, 1, or input pull-up ('z')."""
+    if type(pin) is not int or pin not in GPIO_ALLOWED:
+        raise ValueError(f"GPIO {pin} not permitted")
+    if type(value) is not str and type(value) is not int:
+        raise ValueError("invalid GPIO value")
     with _gpio_lock:
-        if _gpio_chip is None:
-            _gpio_chip = gpiod.Chip("/dev/gpiochip0")
-
-        if value == "z":
-            # Switch to input with pull-up (not floating)
-            if pin in _gpio_requests:
-                _gpio_requests[pin].release()
-                del _gpio_requests[pin]
-            _gpio_requests[pin] = _gpio_chip.request_lines(
-                consumer="serial-portal",
-                config={pin: gpiod.LineSettings(
-                    direction=gpiod.line.Direction.INPUT,
-                    bias=gpiod.line.Bias.PULL_UP,
-                )},
-            )
-            _gpio_directions[pin] = "input"
-            return
-
-        gval = gpiod.line.Value.ACTIVE if value else gpiod.line.Value.INACTIVE
-
-        # Request as output if not already, or reconfigure if switching from input
-        if pin not in _gpio_requests or _gpio_directions.get(pin) == "input":
-            if pin in _gpio_requests:
-                _gpio_requests[pin].release()
-                del _gpio_requests[pin]
-            _gpio_requests[pin] = _gpio_chip.request_lines(
-                consumer="serial-portal",
-                config={pin: gpiod.LineSettings(
-                    direction=gpiod.line.Direction.OUTPUT,
-                    output_value=gval,
-                )},
-            )
-        else:
-            _gpio_requests[pin].set_value(pin, gval)
-        _gpio_directions[pin] = "output"
+        _gpio_get_controller().set(pin, value)
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +556,28 @@ def load_config(path: str) -> dict[str, dict]:
             _global_config["gpio_en"] = cfg["gpio_en"]
         if cfg.get("debug_probes"):
             _global_config["debug_probes"] = cfg["debug_probes"]
+        # GPIO settings are opt-in; absent key retains Pi defaults.
+        gpio_cfg = cfg.get("gpio")
+        if gpio_cfg is not None:
+            if not isinstance(gpio_cfg, dict):
+                raise ValueError("gpio must be an object")
+            allowed_keys = {"chip", "drive", "allowed_lines"}
+            if set(gpio_cfg) - allowed_keys:
+                raise ValueError("unsupported gpio configuration fields")
+            chip = gpio_cfg.get("chip", "/dev/gpiochip0")
+            drive = gpio_cfg.get("drive", "push_pull")
+            permitted = gpio_cfg.get("allowed_lines", sorted(GPIO_ALLOWED))
+            if not isinstance(chip, str) or not chip.startswith("/dev/gpiochip"):
+                raise ValueError("gpio.chip must name a /dev/gpiochip device")
+            if drive not in ("push_pull", "open_drain"):
+                raise ValueError("invalid gpio.drive")
+            if not isinstance(permitted, list) or not permitted or any(
+                type(p) is not int or p < 0 for p in permitted
+            ) or len(permitted) != len(set(permitted)):
+                raise ValueError("gpio.allowed_lines must contain unique nonnegative integers")
+            _gpio_settings.update(chip=chip, drive=drive)
+            GPIO_ALLOWED.clear()
+            GPIO_ALLOWED.update(permitted)
         # Fixed slot definitions — each has label, optional usb_prefix
         for sdef in cfg.get("slots", []):
             label = sdef["label"]
@@ -3932,18 +3929,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json({"ok": True, "pin": pin, "value": value})
 
     def _handle_gpio_status(self):
-        pins = {}
         with _gpio_lock:
-            for pin, req in _gpio_requests.items():
-                try:
-                    val = req.get_value(pin)
-                    # Track direction from our own state
-                    direction = _gpio_directions.get(pin, "unknown")
-                    pins[str(pin)] = {"direction": direction, "value": val.value}
-                except Exception:
-                    pins[str(pin)] = {"direction": "unknown", "value": None}
+            pins = (_gpio_controller.status()
+                    if _gpio_controller is not None else {})
         self._send_json({"ok": True, "pins": pins})
-
     # -- UDP log handlers --
 
     def _handle_get_udplog(self, qs):

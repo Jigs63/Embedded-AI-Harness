@@ -100,6 +100,26 @@ class GPIOController:
             self._requests[line] = request
             self._modes[line] = mode
 
+    def status(self) -> dict:
+        """Report retained lines without opening or changing any GPIO."""
+        with self._lock:
+            if self._closed:
+                return {}
+            result = {}
+            for offset, request in self._requests.items():
+                try:
+                    if self._v2:
+                        raw = request.get_value(offset)
+                        value = 1 if raw == self._gpiod.line.Value.ACTIVE else 0
+                    else:
+                        value = int(request.get_value())
+                except OSError:
+                    value = None
+                result[str(offset)] = {
+                    "direction": self._modes[offset], "value": value
+                }
+            return result
+
     def close(self) -> None:
         """Release all GPIO requests. Call after releasing active-low outputs."""
         with self._lock:
