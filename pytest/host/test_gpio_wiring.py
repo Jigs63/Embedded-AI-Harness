@@ -23,6 +23,14 @@ class GpioWiringTests(unittest.TestCase):
         self.lines = {}
         self.boot_at_reset = []
         self.boot_strapped = False
+        self.console_open = self.mock(portal.os, "open", return_value=42)
+        self.console_close = self.mock(portal.os, "close")
+        self.console_read = self.mock(portal.os, "read", side_effect=[
+            b"ESP-ROM:esp32s3\r\nI (100) main_task: Calling app_", b"main()\r\n",
+        ])
+        self.console_ioctl = self.mock(portal.fcntl, "ioctl")
+        self.console_raw = self.mock(portal.tty, "setraw")
+        self.mock(portal.select, "select", return_value=([42], [], []))
 
         self.gpio = self.mock(portal, "_gpio_set", side_effect=self.set_gpio)
         self.lookup = self.mock(portal, "_usb_device_from_devnode", return_value="8-2.3")
@@ -72,10 +80,13 @@ class GpioWiringTests(unittest.TestCase):
 
     def probe_rom(self, node, **options):
         self.assertEqual(node, self.node)
-        if options.get("rom_only"):
+        if self.instance[0] == "303a:1001":
+            self.assertTrue(options.get("rom_only"))
             self.assertEqual(self.lines[18], "z")
         if self.boot_strapped:
             return True, "MAC"
+        if self.instance[0] == "303a:1001":
+            return False, "esptool timed out talking to the device"
         return False, "Failed to connect: No serial data received."
 
     def stop_proxy(self, slot):
@@ -94,17 +105,22 @@ class GpioWiringTests(unittest.TestCase):
             portal.Handler._handle_gpio_test(handler)
         return handler._send_json.call_args.args[0]
 
-    def test_native_reconnect_uses_renumbered_tty_without_banner(self):
+    def test_native_ab_succeeds_when_rom_probe_would_time_out_in_application(self):
         result = self.request()
         self.assertTrue(result["ok"])
         self.assertTrue(result["en_wired"])
         self.assertTrue(result["boot_wired"])
+        self.assertIn("application startup observed with BOOT released", result["detail"])
         self.assertIn("ROM download mode verified", result["detail"])
         self.banner.assert_not_called()
-        self.assertEqual(self.probe.call_args_list, [
-            call("/dev/ttyACM1", timeout_s=5.0, rom_only=True),
-            call("/dev/ttyACM2", timeout_s=5.0, rom_only=True),
-        ])
+        self.probe.assert_called_once_with("/dev/ttyACM2", timeout_s=5.0, rom_only=True)
+        self.console_open.assert_called_once_with(
+            "/dev/ttyACM1", portal.os.O_RDONLY | portal.os.O_NOCTTY | portal.os.O_NONBLOCK)
+        self.console_ioctl.assert_called_once_with(
+            42, portal.termios.TIOCMBIC,
+            portal.struct.pack("i", portal.termios.TIOCM_DTR | portal.termios.TIOCM_RTS))
+        self.console_raw.assert_called_once_with(42, portal.termios.TCSANOW)
+        self.console_close.assert_called_once_with(42)
         self.assertEqual(self.boot_at_reset, [False, True, False])
         self.assertFalse(self.boot_strapped)
         self.assertEqual(self.slot["_devnodes"], {"kernel-path": "/dev/ttyACM3"})
@@ -155,7 +171,7 @@ class GpioWiringTests(unittest.TestCase):
         self.assertFalse(result["boot_wired"])
         self.assertIn("BOOT reset: USB device disconnected but reconnection timed out", result["detail"])
         self.assertEqual(self.lines, {17: "z", 18: "z"})
-        self.probe.assert_called_once_with("/dev/ttyACM1", timeout_s=5.0, rom_only=True)
+        self.probe.assert_not_called()
         self.assertEqual(self.boot_at_reset, [False, True, False])
         self.start.assert_called_once()
 
@@ -169,7 +185,7 @@ class GpioWiringTests(unittest.TestCase):
         self.start.assert_called_once()
 
     def test_rom_probe_failure_is_distinct_from_reconnection_failure(self):
-        self.probe.side_effect = [(False, "No serial data received."), (False, "No ROM sync reply")]
+        self.probe.side_effect = [(False, "esptool timed out talking to the device")]
         result = self.request()
         self.assertTrue(result["en_wired"])
         self.assertFalse(result["boot_wired"])
@@ -215,29 +231,48 @@ class GpioWiringTests(unittest.TestCase):
         self.banner.assert_called_once()
         self.assertEqual(self.probe.call_args_list, [
             call("/dev/ttyACM0", timeout_s=5.0, rom_only=True),
-            call("/dev/ttyACM0"),
+            call("/dev/ttyACM0", rom_only=True),
         ])
         self.assertEqual(self.lines, {17: "z", 18: "z"})
         self.start.assert_called_once()
 
     def test_already_in_rom_baseline_is_inconclusive(self):
-        self.probe.side_effect = None
-        self.probe.return_value = (True, "MAC")
+        self.console_read.side_effect = [b"boot:0x0 (DOWNLOAD(USB/UART0))\r\nwaiting for download\r\n"]
         result = self.request()
         self.assertFalse(result["ok"])
         self.assertFalse(result["boot_wired"])
-        self.assertIn("already responds with BOOT released", result["error"])
+        self.assertIn("ROM download mode was observed with BOOT released", result["error"])
         self.assertEqual(self.boot_at_reset, [False])
         self.assertEqual(self.lines, {17: "z", 18: "z"})
+        self.probe.assert_not_called()
         self.save.assert_not_called()
+        self.start.assert_called_once()
 
-    def test_baseline_tool_error_does_not_count_as_rom_rejection(self):
-        self.probe.side_effect = None
-        self.probe.return_value = (False, "could not run esptool: permission denied")
+    def test_reenumerated_but_unreachable_console_is_inconclusive(self):
+        self.console_open.side_effect = OSError("device disconnected")
         result = self.request()
         self.assertFalse(result["ok"])
-        self.assertIn("Could not establish", result["error"])
+        self.assertTrue(result["en_wired"])
+        self.assertFalse(result["boot_wired"])
+        self.assertIn("Could not read the native USB application console", result["error"])
         self.assertEqual(self.boot_at_reset, [False])
+        self.probe.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_silent_or_bootloader_only_console_is_inconclusive(self):
+        def read(fd, size):
+            self.advance(0.1)
+            return b"boot:0x8 (SPI_FAST_FLASH_BOOT)\r\n"
+
+        self.console_read.side_effect = read
+        result = self.request()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["boot_wired"])
+        self.assertIn("No ESP-IDF application startup", result["error"])
+        self.assertLess(self.now, 4)
+        self.assertEqual(self.boot_at_reset, [False])
+        self.probe.assert_not_called()
+        self.save.assert_not_called()
 
     def test_missing_transport_does_not_fall_back_to_uart(self):
         for location in (None, "8-2.3"):
@@ -328,14 +363,14 @@ class GpioWiringTests(unittest.TestCase):
         })
 
     def test_usb_generation_change_during_baseline_is_inconclusive(self):
-        def change_instance(node, **options):
+        def change_instance(fd, size):
             self.instance = ("303a:1001", "99")
-            return False, "No serial data received."
+            return b"I (100) main_task: Calling app_main()\r\n"
 
-        self.probe.side_effect = change_instance
+        self.console_read.side_effect = change_instance
         result = self.request()
         self.assertFalse(result["ok"])
-        self.assertIn("changed during the ROM baseline", result["error"])
+        self.assertIn("changed during the application baseline", result["error"])
         self.assertEqual(self.boot_at_reset, [False])
 
     def test_delayed_native_events_do_not_replace_live_tty(self):

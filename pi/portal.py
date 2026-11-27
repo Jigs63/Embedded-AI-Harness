@@ -9,6 +9,11 @@ Hardware config loaded from testbench.json (GPIO pins, debug probes).
 
 import http.server
 import collections
+import fcntl
+import select
+import struct
+import termios
+import tty
 import json
 import os
 import base64
@@ -2355,14 +2360,59 @@ def _gpio_test_release_failed(result: dict, errors: list[str]) -> None:
                       error="; ".join(filter(None, [result.get("error"), *errors])))
 
 
-def _rom_baseline_error(node: str) -> str | None:
-    """Require a ROM protocol rejection, rather than a tool or port error."""
+def _uart_rom_baseline_error(node: str) -> str | None:
+    """Keep the existing UART baseline check for a ROM protocol rejection."""
     reached, detail = _download_mode_reached(node, timeout_s=5.0, rom_only=True)
     if reached:
         return "ROM download mode already responds with BOOT released."
     if "No serial data received" in detail or "Wrong boot mode detected" in detail:
         return None
     return f"Could not establish a BOOT-released ROM baseline ({detail})."
+
+
+_APP_STARTUP = re.compile(
+    rb"main_task: (?:Calling app_main\(\)|Returned from app_main\(\))"
+)
+_ROM_DOWNLOAD = re.compile(
+    rb"^\s*(?:waiting for download|(?:rst:[^,]+,)?boot:0x[0-9a-fA-F]+\s*\(DOWNLOAD)",
+    re.IGNORECASE,
+)
+
+
+def _observe_native_usb_boot(node: str, timeout: float = 3.0) -> tuple[bool, str]:
+    """Look for fresh ESP-IDF application startup on a newly enumerated tty."""
+    try:
+        # Keep data queued during enumeration: pyserial flushes input on
+        # open. CDC ACM may assert modem lines on open; clear them immediately
+        # and have the caller confirm that the USB instance stayed the same.
+        fd = os.open(node, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("i", termios.TIOCM_DTR | termios.TIOCM_RTS))
+            tty.setraw(fd, termios.TCSANOW)
+            deadline = time.monotonic() + timeout
+            pending = b""
+            while (remaining := deadline - time.monotonic()) > 0:
+                readable, _, _ = select.select([fd], [], [], remaining)
+                if not readable:
+                    break
+                try:
+                    chunk = os.read(fd, 512)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    raise OSError("native USB console disconnected")
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()[-512:]
+                for line in lines:
+                    if _ROM_DOWNLOAD.search(line):
+                        return False, "ROM download mode was observed with BOOT released."
+                    if _APP_STARTUP.search(line):
+                        return True, "ESP-IDF application startup observed with BOOT released."
+        finally:
+            os.close(fd)
+    except (OSError, termios.error) as exc:
+        return False, f"Could not read the native USB application console ({exc})."
+    return False, "No ESP-IDF application startup was observed on the native USB console."
 
 
 def _pulse_native_usb_en(pin: int, location: str, previous: tuple[str, str] | None,
@@ -2429,7 +2479,7 @@ def _test_native_usb_gpio(slot: dict, location: str, instance: tuple[str, str],
                     return
             en_needs_release = True
             node, detail = _pulse_native_usb_en(
-                en, location, instance, settle=NATIVE_USB_BOOT_DELAY_S)
+                en, location, instance, settle=NATIVE_USB_BOOT_DELAY_S if boot is None else 0)
             result.update(en_wired=bool(node), detail=f"EN: {detail}")
             if not node:
                 return
@@ -2440,18 +2490,19 @@ def _test_native_usb_gpio(slot: dict, location: str, instance: tuple[str, str],
             stage = "BOOT baseline"
             instance = usb_topology.device_instance(location)
             if not instance or instance[0] != _NATIVE_USB_ID or _current_usb_devnode(location) != node:
-                result.update(ok=False, error="Native USB device became unavailable before the ROM baseline.")
+                result.update(ok=False, error="Native USB device became unavailable before the application baseline.")
                 return
-            # The board has settled with BOOT released. A no-reset probe
-            # must fail to sync on this same USB instance. Treat a positive
-            # baseline, a transport change, or a tool error as inconclusive.
-            baseline_error = _rom_baseline_error(node)
+            # Read as soon as the new tty exists so startup lines are less
+            # likely to be lost. Silence or USB enumeration alone is ambiguous.
+            app_started, baseline_detail = _observe_native_usb_boot(node)
             if (usb_topology.device_instance(location) != instance
                     or _current_usb_devnode(location) != node):
-                baseline_error = "Native USB device changed during the ROM baseline."
-            if baseline_error:
-                result.update(ok=False, error=baseline_error)
+                app_started = False
+                baseline_detail = "Native USB device changed during the application baseline."
+            if not app_started:
+                result.update(ok=False, error=f"BOOT baseline inconclusive: {baseline_detail}")
                 return
+            result["detail"] += f" {baseline_detail}"
 
             stage = "BOOT"
             boot_needs_release = True
@@ -2613,7 +2664,7 @@ def _test_uart_gpio(slot: dict, gpio_en, gpio_boot, label: str, result: dict) ->
             if was_running:
                 stop_proxy(slot)
         try:
-            baseline_error = _rom_baseline_error(slot.get("devnode") or "")
+            baseline_error = _uart_rom_baseline_error(slot.get("devnode") or "")
             if baseline_error:
                 result.update(ok=False, error=baseline_error)
                 return
@@ -2623,7 +2674,7 @@ def _test_uart_gpio(slot: dict, gpio_en, gpio_boot, label: str, result: dict) ->
             time.sleep(0.15)
             _gpio_set(gpio_en, 1)
             time.sleep(1.5)
-            ok, detail = _download_mode_reached(slot.get("devnode") or "")
+            ok, detail = _download_mode_reached(slot.get("devnode") or "", rom_only=True)
             result["boot_wired"] = ok
             result["detail"] += (
                 "BOOT held across the reset reached download mode."
