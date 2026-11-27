@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pi'))
-import usb_topology as usb
+import usb_topology as usb  # noqa: E402
 
 
 class LocationTests(unittest.TestCase):
@@ -32,6 +32,18 @@ class LocationTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
+    def test_instance_uses_exact_port_and_tracks_reenumeration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sibling = root / '8-1.2'
+            sibling.mkdir()
+            for field, data in (('idVendor', '303a'), ('idProduct', '1001'), ('devnum', '4')):
+                (sibling / field).write_text(data)
+            self.assertIsNone(usb.device_instance('8-1', root=root))
+            self.assertEqual(usb.device_instance('8-1.2', root=root), ('303a:1001', '4'))
+            (sibling / 'devnum').write_text('7')
+            self.assertEqual(usb.device_instance('8-1.2', root=root), ('303a:1001', '7'))
+
     def test_only_target_and_descendants(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

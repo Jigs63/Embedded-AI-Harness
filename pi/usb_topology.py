@@ -34,6 +34,21 @@ def is_device_at_or_below(name: str, location: str) -> bool:
     return name == location or name.startswith(location + '.')
 
 
+def device_instance(location: str | None,
+                    *, root: str | Path = '/sys/bus/usb/devices') -> tuple[str, str] | None:
+    """Read VID:PID and USB device number at an exact kernel port."""
+    if not location or not _LOCATION.fullmatch(location):
+        return None
+    try:
+        path = Path(root) / location
+        vendor = (path / 'idVendor').read_text().strip()
+        product = (path / 'idProduct').read_text().strip()
+        number = (path / 'devnum').read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+    return f'{vendor}:{product}', number
+
+
 def scan_devices(location: str | None,
                  *, root: str | Path = '/sys/bus/usb/devices') -> list[dict]:
     if not location or not _LOCATION.fullmatch(location):

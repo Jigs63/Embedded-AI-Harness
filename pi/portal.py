@@ -238,15 +238,21 @@ def _devnode_from_usb_device(usb_device: str, timeout: float = 15.0) -> str | No
     healthy under a different name — the recovery check inventing its own
     failure. Ask sysfs which tty belongs to this USB device instead.
     """
-    import glob
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        for path in glob.glob(f"/sys/bus/usb/devices/{usb_device}:*/tty/*"):
-            name = os.path.basename(path)
-            node = f"/dev/{name}"
-            if os.path.exists(node):
-                return node
+        node = _current_usb_devnode(usb_device)
+        if node:
+            return node
         time.sleep(0.5)
+    return None
+
+
+def _current_usb_devnode(usb_device: str) -> str | None:
+    import glob
+    for path in glob.glob(f"/sys/bus/usb/devices/{usb_device}:*/tty/*"):
+        node = f"/dev/{os.path.basename(path)}"
+        if os.path.exists(node):
+            return node
     return None
 
 
@@ -2200,8 +2206,8 @@ def _start_flap_recovery(slot: dict):
     then dispatches to GPIO or no-GPIO recovery in a background thread."""
     label = slot["label"] or slot["slot_key"][-20:]
 
-    if slot["_recovering"]:
-        return  # Already in a recovery cycle
+    if slot["_recovering"] or slot.get("_gpio_testing"):
+        return
 
     slot["_recovering"] = True
     slot["state"] = STATE_RECOVERING
@@ -2246,7 +2252,8 @@ def _start_flap_recovery(slot: dict):
     t.start()
 
 
-def _download_mode_reached(devnode: str, timeout_s: float = 25.0) -> tuple:
+def _download_mode_reached(devnode: str, timeout_s: float = 25.0,
+                           *, rom_only: bool = False) -> tuple:
     """Is the device actually in download mode? Returns (ok, detail).
 
     Asks the only question that matters to the caller: can a flasher talk to
@@ -2261,10 +2268,10 @@ def _download_mode_reached(devnode: str, timeout_s: float = 25.0) -> tuple:
     if not devnode or not os.path.exists(devnode):
         return False, f"no devnode ({devnode or 'unknown'}) after rebind"
     try:
+        probe = ["--no-stub", "read-mac"] if rom_only else ["chip-id"]
         proc = subprocess.run(
             ESPTOOL + ["--port", devnode, "--before", "no-reset",
-                       "--after", "no-reset", "--connect-attempts", "1",
-                       "chip-id"],
+                       "--after", "no-reset", "--connect-attempts", "1"] + probe,
             capture_output=True, text=True, timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
@@ -2289,10 +2296,9 @@ def _download_mode_reached(devnode: str, timeout_s: float = 25.0) -> tuple:
 #
 # The operator could be asked to confirm the wiring, but a person recalling
 # what they soldered is an observation by eye, and this project's own rule is
-# that observations belong to instruments. So measure it: pulsing EN on a
-# wired board resets it and the ROM says so on serial; holding BOOT low
-# across that reset puts a wired board in download mode, which esptool can
-# confirm. Both are answerable in about fifteen seconds.
+# that observations belong to instruments. EN is measured by a ROM banner
+# on a UART bridge or by USB re-enumeration on native USB. A separate ROM
+# probe checks whether holding BOOT across reset reached download mode.
 GPIO_WIRING_FILE = os.environ.get(
     "GPIO_WIRING_FILE", "/var/lib/rfc2217/gpio-wiring.json")
 
@@ -2329,11 +2335,211 @@ def _saw_rom_banner(slot: dict, since: float, timeout: float) -> bool:
     return False
 
 
-def test_gpio_wiring(slot: dict) -> dict:
-    """Drive EN and BOOT and observe whether this board is actually wired.
+_NATIVE_USB_ID = "303a:1001"
+_GPIO_TEST_LOCK = threading.Lock()
 
-    Returns {ok, en_wired, boot_wired, detail}. Leaves the board running.
-    """
+
+def _release_gpio_test_lines(*lines: tuple[str, int]) -> list[str]:
+    errors = []
+    for name, pin in lines:
+        try:
+            _gpio_set(pin, "z")
+        except Exception as exc:
+            errors.append(f"{name} GPIO release failed: {exc}")
+    return errors
+
+
+def _gpio_test_release_failed(result: dict, errors: list[str]) -> None:
+    if errors:
+        result.update(ok=False, boot_wired=False, release_failed=True,
+                      error="; ".join(filter(None, [result.get("error"), *errors])))
+
+
+def _rom_baseline_error(node: str) -> str | None:
+    """Require a ROM protocol rejection, rather than a tool or port error."""
+    reached, detail = _download_mode_reached(node, timeout_s=5.0, rom_only=True)
+    if reached:
+        return "ROM download mode already responds with BOOT released."
+    if "No serial data received" in detail or "Wrong boot mode detected" in detail:
+        return None
+    return f"Could not establish a BOOT-released ROM baseline ({detail})."
+
+
+def _pulse_native_usb_en(pin: int, location: str, previous: tuple[str, str] | None,
+                         *, settle: float = 0) -> tuple[str | None, str]:
+    """Observe the old USB instance leave under EN and wait for a fresh tty."""
+    _gpio_set(pin, 0)
+    time.sleep(0.15)
+    deadline = time.monotonic() + 1.0
+    current = usb_topology.device_instance(location) if previous else None
+    while current is not None:
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+        current = usb_topology.device_instance(location)
+    _gpio_set(pin, 1)
+    if current is not None:
+        return None, "USB device did not disconnect while EN was low."
+
+    deadline = time.monotonic() + 5.0
+    if settle:
+        time.sleep(settle)
+    while time.monotonic() < deadline:
+        current = usb_topology.device_instance(location)
+        if current and current[0] == _NATIVE_USB_ID and current != previous:
+            node = _current_usb_devnode(location)
+            if node and usb_topology.device_instance(location) == current:
+                return node, "USB device disconnected and re-enumerated."
+        time.sleep(0.1)
+    return None, "USB device disconnected but reconnection timed out."
+
+
+def _test_native_usb_gpio(slot: dict, location: str, instance: tuple[str, str],
+                          result: dict) -> None:
+    en, boot = slot.get("gpio_en"), slot.get("gpio_boot")
+    if en is None:
+        result["detail"] = "No gpio_en configured, so EN and BOOT cannot be tested."
+        return
+    if not slot["_lock"].acquire(blocking=False):
+        result.update(ok=False, error="Slot is busy")
+        return
+    try:
+        if (slot["_recovering"] or slot["flapping"]
+                or debug_controller.is_debugging(slot["label"])):
+            result.update(ok=False, error="Slot is recovering, flapping, or debugging")
+            return
+        was_running = slot["running"]
+        old_node = slot["devnode"]
+        port_keys = {key for key, node in slot["_devnodes"].items() if node == old_node}
+        slot.setdefault("_gpio_usb_ports", {}).update(dict.fromkeys(port_keys, location))
+        slot["_gpio_testing"] = location
+        en_needs_release = False
+        boot_needs_release = False
+        boot_reset_attempted = False
+        stage = "EN"
+        try:
+            if was_running:
+                stop_proxy(slot)
+            if usb_topology.device_instance(location) != instance:
+                result.update(ok=False, error="Native USB device became unavailable before the EN test.")
+                return
+            if boot is not None:
+                _gpio_test_release_failed(result, _release_gpio_test_lines(("BOOT", boot)))
+                if not result["ok"]:
+                    return
+            en_needs_release = True
+            node, detail = _pulse_native_usb_en(
+                en, location, instance, settle=NATIVE_USB_BOOT_DELAY_S)
+            result.update(en_wired=bool(node), detail=f"EN: {detail}")
+            if not node:
+                return
+            if boot is None:
+                result["detail"] += " No gpio_boot configured, so BOOT was not tested."
+                return
+
+            stage = "BOOT baseline"
+            instance = usb_topology.device_instance(location)
+            if not instance or instance[0] != _NATIVE_USB_ID or _current_usb_devnode(location) != node:
+                result.update(ok=False, error="Native USB device became unavailable before the ROM baseline.")
+                return
+            # The board has settled with BOOT released. A no-reset probe
+            # must fail to sync on this same USB instance. Treat a positive
+            # baseline, a transport change, or a tool error as inconclusive.
+            baseline_error = _rom_baseline_error(node)
+            if (usb_topology.device_instance(location) != instance
+                    or _current_usb_devnode(location) != node):
+                baseline_error = "Native USB device changed during the ROM baseline."
+            if baseline_error:
+                result.update(ok=False, error=baseline_error)
+                return
+
+            stage = "BOOT"
+            boot_needs_release = True
+            _gpio_set(boot, 0)
+            time.sleep(0.05)
+            boot_reset_attempted = True
+            # Opening CDC ACM may change modem lines even with esptool's
+            # no-reset. Allow boot to settle and release the strap first.
+            node, detail = _pulse_native_usb_en(
+                en, location, instance, settle=NATIVE_USB_BOOT_DELAY_S)
+            result["detail"] += f" BOOT reset: {detail}"
+            if node:
+                release_errors = _release_gpio_test_lines(("BOOT", boot))
+                _gpio_test_release_failed(result, release_errors)
+                if release_errors:
+                    return
+                boot_needs_release = False
+                probe_instance = usb_topology.device_instance(location)
+                if (not probe_instance or probe_instance[0] != _NATIVE_USB_ID
+                        or probe_instance == instance or _current_usb_devnode(location) != node):
+                    result.update(ok=False, error="Native USB device unavailable before the ROM probe.")
+                    return
+                ok, detail = _download_mode_reached(node, timeout_s=5.0, rom_only=True)
+                if (usb_topology.device_instance(location) != probe_instance
+                        or _current_usb_devnode(location) != node):
+                    result.update(ok=False, error="Native USB device changed during the ROM probe.")
+                    return
+                result["boot_wired"] = ok
+                result["detail"] += (
+                    " ROM download mode verified." if ok else
+                    f" ROM download-mode verification failed ({detail}).")
+        except Exception as exc:
+            result.update(ok=False, error=f"{stage} test failed: {exc}")
+        finally:
+            errors = []
+            boot_release_errors = (_release_gpio_test_lines(("BOOT", boot))
+                                   if boot_needs_release else [])
+            _gpio_test_release_failed(result, boot_release_errors)
+            if boot_reset_attempted and not boot_release_errors:
+                try:
+                    current = usb_topology.device_instance(location)
+                    if current is None or current[0] == _NATIVE_USB_ID:
+                        normal_node, detail = _pulse_native_usb_en(
+                            en, location, current, settle=NATIVE_USB_BOOT_DELAY_S)
+                        result["detail"] += f" Normal-boot reset: {detail}"
+                        if not normal_node:
+                            errors.append(f"Normal-boot reset incomplete: {detail}")
+                    else:
+                        errors.append("Normal-boot reset skipped because the USB device changed.")
+                except Exception as exc:
+                    errors.append(f"Normal-boot reset failed: {exc}")
+            if en_needs_release:
+                _gpio_test_release_failed(result, _release_gpio_test_lines(("EN", en)))
+            if errors:
+                result.update(ok=False, error="; ".join(filter(None, [
+                    result.get("error"), *errors])))
+            # Hotplug was suppressed during the intentional resets. Reconcile
+            # only this port, keeping other tty devices on a dual-USB slot.
+            current = usb_topology.device_instance(location)
+            node = _current_usb_devnode(location) if current and current[0] == _NATIVE_USB_ID else None
+            devnodes = slot["_devnodes"]
+            for key in port_keys:
+                if node:
+                    devnodes[key] = node
+                else:
+                    devnodes.pop(key)
+            slot["devnode"] = node or next(iter(devnodes.values()), None)
+            slot["present"] = bool(slot["devnode"])
+            slot["state"] = STATE_IDLE if slot["present"] else STATE_ABSENT
+            if was_running and slot["present"] and not result.get("release_failed"):
+                if not start_proxy(slot):
+                    result["detail"] += " Serial proxy restart failed."
+    finally:
+        slot["_gpio_testing"] = False
+        slot["_lock"].release()
+
+
+def test_gpio_wiring(slot: dict) -> dict:
+    """Serialize wiring tests because GPIO lines can be shared across slots."""
+    if not _GPIO_TEST_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "A GPIO wiring test is already running"}
+    try:
+        return _test_gpio_wiring(slot)
+    finally:
+        _GPIO_TEST_LOCK.release()
+
+
+def _test_gpio_wiring(slot: dict) -> dict:
     label = slot["label"] or slot["slot_key"][-20:]
     gpio_boot = slot.get("gpio_boot")
     gpio_en = slot.get("gpio_en")
@@ -2341,8 +2547,40 @@ def test_gpio_wiring(slot: dict) -> dict:
         return {"ok": False, "error": f"{label}: no GPIO pins configured"}
 
     result = {"ok": True, "en_wired": False, "boot_wired": False, "detail": ""}
+    location = _usb_device_from_devnode(slot.get("devnode") or "")
+    instance = usb_topology.device_instance(location)
+    if not instance:
+        result.update(ok=False, error=f"{label}: USB transport unavailable during discovery")
+        return result
+    if instance[0] == _NATIVE_USB_ID:
+        _test_native_usb_gpio(slot, location, instance, result)
+    else:
+        _test_uart_gpio(slot, gpio_en, gpio_boot, label, result)
 
+    if not result["ok"] and not result.get("release_failed"):
+        return result
+    wired = bool(result["ok"] and result["en_wired"] and result["boot_wired"])
+    slot["gpio_wired"] = wired
+    slot["gpio_wired_detail"] = result.get("error") or result["detail"]
+    _save_gpio_wiring(label, {
+        "en_wired": result["en_wired"],
+        "boot_wired": result["boot_wired"],
+        "gpio_wired": wired,
+        "detail": slot["gpio_wired_detail"],
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    log_activity(f"gpio-test({label}): EN={result['en_wired']} "
+                 f"BOOT={result['boot_wired']} — {result['detail']}",
+                 "ok" if wired else "warn")
+    return result
+
+
+def _test_uart_gpio(slot: dict, gpio_en, gpio_boot, label: str, result: dict) -> None:
     # ── EN: pulse it and listen for the ROM ──────────────────────────
+    if gpio_en is not None and gpio_boot is not None:
+        _gpio_test_release_failed(result, _release_gpio_test_lines(("BOOT", gpio_boot)))
+        if not result["ok"]:
+            return
     if gpio_en is None:
         result["detail"] = "no gpio_en configured, so EN cannot be tested; "
     else:
@@ -2353,7 +2591,12 @@ def test_gpio_wiring(slot: dict) -> dict:
             time.sleep(0.15)
             _gpio_set(gpio_en, 1)
         except Exception as exc:
-            return {"ok": False, "error": f"{label}: driving EN failed: {exc}"}
+            result.update(ok=False, error=f"{label}: driving EN failed: {exc}")
+            return
+        finally:
+            _gpio_test_release_failed(result, _release_gpio_test_lines(("EN", gpio_en)))
+        if not result["ok"]:
+            return
         result["en_wired"] = _saw_rom_banner(slot, since, timeout=8.0)
         result["detail"] = (
             "EN pulse produced a ROM boot banner; "
@@ -2370,6 +2613,10 @@ def test_gpio_wiring(slot: dict) -> dict:
             if was_running:
                 stop_proxy(slot)
         try:
+            baseline_error = _rom_baseline_error(slot.get("devnode") or "")
+            if baseline_error:
+                result.update(ok=False, error=baseline_error)
+                return
             _gpio_set(gpio_boot, 0)
             time.sleep(0.05)
             _gpio_set(gpio_en, 0)
@@ -2388,29 +2635,25 @@ def test_gpio_wiring(slot: dict) -> dict:
         finally:
             # Always hand the board back running, whatever we learned.
             try:
-                _release_slot_gpio(slot)
-            except Exception:
-                pass
-            if was_running:
+                errors = _release_gpio_test_lines(("BOOT", gpio_boot))
+                _gpio_test_release_failed(result, errors)
+                if not errors:
+                    _gpio_set(gpio_en, 0)
+                    time.sleep(0.1)
+                    _gpio_set(gpio_en, 1)
+                    slot["state"] = STATE_IDLE
+                    slot["_recover_retries"] = 0
+            except Exception as exc:
+                errors.append(f"Normal-boot reset failed: {exc}")
+            finally:
+                _gpio_test_release_failed(result, _release_gpio_test_lines(("EN", gpio_en)))
+            if errors:
+                result["detail"] += " " + " ".join(errors)
+            if was_running and not result.get("release_failed"):
                 with slot["_lock"]:
                     start_proxy(slot)
     elif result["en_wired"]:
         result["detail"] += "no gpio_boot configured, so BOOT was not tested."
-
-    wired = bool(result["en_wired"] and result["boot_wired"])
-    slot["gpio_wired"] = wired
-    slot["gpio_wired_detail"] = result["detail"]
-    _save_gpio_wiring(label, {
-        "en_wired": result["en_wired"],
-        "boot_wired": result["boot_wired"],
-        "gpio_wired": wired,
-        "detail": result["detail"],
-        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    })
-    log_activity(f"gpio-test({label}): EN={result['en_wired']} "
-                 f"BOOT={result['boot_wired']} — {result['detail']}",
-                 "ok" if wired else "warn")
-    return result
 
 
 def _recover_with_gpio(slot: dict, usb_device: str):
@@ -2985,6 +3228,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         label = slot["label"] or slot_key[-20:]
         configured = slot["tcp_port"] is not None
+
+        tested_port = slot.get("_gpio_usb_ports", {}).get(slot_key)
+        testing_port = slot.get("_gpio_testing")
+        if testing_port and tested_port == testing_port:
+            # The test reconciles this interface directly in sysfs.
+            self._send_json({"ok": True, "accepted": False, "gpio_testing": True})
+            return
+        mapped_node = slot["_devnodes"].get(slot_key)
+        if tested_port and action in ("add", "remove"):
+            # A queued event may refer to a previous USB instance, even when
+            # the kernel assigned the same tty name to the latest one.
+            live_node = _current_usb_devnode(tested_port)
+            stale = (devnode != live_node if action == "add" else
+                     bool(live_node) or (mapped_node is not None and mapped_node != devnode))
+            if stale:
+                self._send_json({"ok": True, "accepted": False, "stale": True})
+                return
+        if testing_port and action in ("add", "remove"):
+            # Track other interfaces without interrupting the test's proxy
+            # ownership. Its final reconciliation will select a live tty.
+            if action == "add":
+                slot["_devnodes"][slot_key] = devnode
+            elif mapped_node == devnode:
+                slot["_devnodes"].pop(slot_key, None)
+            self._send_json({"ok": True, "accepted": True, "gpio_testing": True})
+            return
 
         # -- Early exit: if recovery is in progress, ignore all events --
         # The unbind/rebind cycle generates synthetic udev events; don't let
@@ -3627,9 +3896,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _handle_gpio_test(self):
         """POST /api/serial/gpio-test {"slot": "SLOT1"} — measure BOOT/EN.
 
-        Synchronous: it takes about fifteen seconds and the answer is the
-        whole point, so returning "started" would reproduce the defect this
-        exists to remove.
+        Runs synchronously and reports the measured result.
         """
         body = self._read_json() or {}
         slot_label = body.get("slot")
@@ -3657,6 +3924,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         slot = _find_slot_by_label(slot_label)
         if not slot:
             self._send_json({"ok": False, "error": f"slot '{slot_label}' not found"})
+            return
+        if slot.get("_gpio_testing"):
+            self._send_json({"ok": False, "error": "GPIO wiring test in progress"})
             return
         # Pre-flight: recovery unbinds and rebinds a USB device, so if we
         # cannot name that device there is nothing to attempt. Refusing here
