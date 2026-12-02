@@ -45,16 +45,17 @@ SPECS = [
     dict(name="testbench_log", method="GET", path="/api/log", desc="Recent activity-log entries."),
 
     dict(name="flash", method="UPLOAD", path="/api/flash",
-         desc="Flash a board on a USB slot via local-Pi esptool (classic ESP32 behind "
-              "CP2102/CH340/CH9102). Provide bins as {offset: local_path}, e.g. "
-              '{"0x1000":"bootloader.bin","0x8000":"partitions.bin","0xe000":"boot_app0.bin",'
-              '"0x10000":"firmware.bin"}.',
+         desc="Flash a USB slot. Supply bins as {offset: local_path}, or supply "
+              "flash_args_path and the local paths to its binaries in bin_paths.",
          props=p(slot=dict(**S_STR, description="Slot label e.g. SLOT3"),
                  bins={"type": "object", "description": "offset -> local .bin path",
                        "additionalProperties": S_STR},
-                 chip=dict(**S_STR, default="esp32"), baud=dict(**S_STR, default="921600"),
-                 erase=dict(**S_BOOL, default=False)),
-         required=["slot", "bins"], timeout=240),
+                 flash_args_path=dict(**S_STR, description="Local ESP-IDF flash_args file"),
+                 bin_paths={"type": "array", "items": S_STR, "minItems": 1,
+                            "description": "Local binary paths for flash_args"},
+                 chip=dict(**S_STR, description="Defaults to esp32 with bins or auto with flash_args"),
+                 baud=dict(**S_STR, default="921600"), erase=dict(**S_BOOL, default=False)),
+         required=["slot"], timeout=240),
     dict(name="ota", method="UPLOAD", path="/api/ota",
          desc="OTA-flash a deployed (off-USB, on-LAN) board via espota relayed by the Pi. "
               "Reads firmware_path locally and uploads it.",
@@ -256,11 +257,28 @@ def _upload_parts(spec, args):
         with open(path, "rb") as f:
             return {"project": args["project"]}, [("file", os.path.basename(path), f.read())]
     if spec["name"] == "flash":
-        fields = {"slot": args["slot"], "chip": args.get("chip", "esp32"), "baud": args.get("baud", "921600")}
+        generated = "flash_args_path" in args
+        fields = {"slot": args["slot"], "chip": args.get("chip", "auto" if generated else "esp32"),
+                  "baud": args.get("baud", "921600")}
         if args.get("erase"):
             fields["erase"] = "1"
         files = []
-        for offset, path in (args.get("bins") or {}).items():
+        if generated:
+            paths = args.get("bin_paths")
+            if "bins" in args or not args["flash_args_path"] or not paths:
+                raise ValueError("supply flash_args_path and bin_paths without bins")
+            names = [os.path.basename(path) for path in paths]
+            if len(set(names)) != len(names):
+                raise ValueError("flash_args binaries must have unique basenames")
+            with open(args["flash_args_path"], "rb") as f:
+                files.append(("flash_args", "flash_args", f.read()))
+            for name, path in zip(names, paths):
+                with open(path, "rb") as f:
+                    files.append(("image", name, f.read()))
+            return fields, files
+        if "bin_paths" in args or not args.get("bins"):
+            raise ValueError("supply bins or both flash_args_path and bin_paths")
+        for offset, path in args["bins"].items():
             with open(path, "rb") as f:
                 files.append(("bin@" + offset, os.path.basename(path), f.read()))
         return fields, files
