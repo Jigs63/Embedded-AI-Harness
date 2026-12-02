@@ -4165,12 +4165,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     continue
                 tokens = line.split()
                 if tokens[0].startswith("--"):
-                    if tokens[0] in ("--flash_mode", "--flash-mode") and len(tokens) > 1:
-                        flash_mode = tokens[1]
-                    elif tokens[0] in ("--flash_freq", "--flash-freq") and len(tokens) > 1:
-                        flash_freq = tokens[1]
-                    elif tokens[0] in ("--flash_size", "--flash-size") and len(tokens) > 1:
-                        flash_size = tokens[1]
+                    # ESP-IDF writes multiple option/value pairs on one line.
+                    for flag, value in zip(tokens, tokens[1:]):
+                        if flag in ("--flash_mode", "--flash-mode"):
+                            flash_mode = value
+                        elif flag in ("--flash_freq", "--flash-freq"):
+                            flash_freq = value
+                        elif flag in ("--flash_size", "--flash-size"):
+                            flash_size = value
                     continue
                 if len(tokens) >= 2:
                     try:
